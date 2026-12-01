@@ -86,8 +86,21 @@ find_host_alias() {
     done
 }
 
+# True when the daemon finished a complete refresh (every account listed, every
+# key loaded) within cache_fresh_seconds (config.json, default 3600).
+cache_is_complete() {
+    local stamp="$CACHE_DIR/last_full_sync" synced max_age now
+    [[ -f "$CACHE_FILE" && -s "$stamp" ]] || return 1
+    synced=$(cat "$stamp" 2>/dev/null)
+    [[ "$synced" =~ ^[0-9]+$ ]] || return 1
+    max_age=$(jq -r '.cache_fresh_seconds // 3600' "$CONFIG" 2>/dev/null)
+    [[ "$max_age" =~ ^[0-9]+$ ]] || max_age=3600
+    now=$(date +%s)
+    [[ $((now - synced)) -lt $max_age ]]
+}
+
 # Sets FOUND_CFG, FOUND_ID, FOUND_NOTES; returns 0 on match
-# Tries local cache first, falls back to API
+# Tries local cache first, falls back to API when the cache is missing or old
 find_secret() {
     local host="$1"
 
@@ -105,7 +118,12 @@ find_secret() {
         fi
     fi
 
-    # Cache miss — call API
+    # Miss in a cache the daemon completed recently: the host is not in Psono.
+    # Asking the API again costs one request per secret on every ssh/git call
+    # and gets the account rate-limited.
+    cache_is_complete && return 1
+
+    # Cache missing or old — call API
     local num_accounts
     num_accounts=$(jq '.accounts | length' "$CONFIG")
 

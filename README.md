@@ -115,6 +115,9 @@ Multiple Psono accounts are supported. The wrapper searches all accounts in orde
 | `socket_path` | `~/.ssh/psono-agent.sock` | Unix socket for the background agent |
 | `refresh_interval` | `60` | Seconds between daemon key refresh cycles |
 | `log_level` | `INFO` | Logging level (`INFO`, `WARNING`, `ERROR`) |
+| `cache_fresh_seconds` | `3600` | Optional. How long the wrapper trusts the daemon's last complete refresh: within it, a host missing from the cache is treated as not in Psono and goes straight to `/usr/bin/ssh` without an API call |
+
+Rate limits: the Psono server answers `429 Too Many Requests` when asked too often, and listing an account costs one request per secret. The daemon therefore retries a refused listing, keeps an account's cached hosts when its listing still fails, and skips keys the agent already holds. A host added to Psono appears after the next refresh; force one with `systemctl --user kill -s HUP psono-ssh-agent`.
 
 `~/.config/psonoci/*.toml` — one file per Psono account:
 

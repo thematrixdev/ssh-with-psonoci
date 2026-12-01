@@ -34,10 +34,11 @@ Three components:
 - Psono secret `title` = SSH Host alias; `notes` = ssh_config directives (one per line, `Key Value` format)
 - Notes lines without a space are silently skipped (backward compat)
 - Credential files (`~/.config/psonoci/*.toml`) must be chmod 600 and must never be committed
+- Psono rate-limits (HTTP 429) and `psonoci api-key secrets` costs one request per secret, so API calls are budgeted: the daemon retries a refused listing, keeps a failed account's cached entries, takes public keys from the listing, and skips keys already in the agent; the wrapper skips the API on a miss while `~/.cache/psono-agent/last_full_sync` (written only by a complete refresh) is younger than `cache_fresh_seconds`
 
 ## Common Tasks
 
 - **Add a host**: Create an SSH Key secret in Psono with `title` = host alias, `notes` = ssh_config directives
 - **Deploy changes**: Copy scripts to `~/.local/bin/`, service to `~/.config/systemd/user/`, then `systemctl --user restart psono-ssh-agent`
-- **Test**: `ssh <host-alias>` or `SSH_AUTH_SOCK=~/.ssh/psono-agent.sock ssh-add -l`
+- **Test**: `tests/run.sh` (stub `psonoci`, temp `HOME`; covers the rate-limit handling), then `ssh <host-alias>` or `SSH_AUTH_SOCK=~/.ssh/psono-agent.sock ssh-add -l`
 - **Push**: `GIT_SSH_COMMAND="/usr/bin/ssh -i ~/.ssh/keys/github.com" git push` (until github.com key is in Psono)

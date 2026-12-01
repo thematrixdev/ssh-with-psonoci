@@ -51,19 +51,49 @@ ssh_add_fallback() {
     SSH_AUTH_SOCK="$SOCKET_PATH" ssh-add "$tmpkey" >/dev/null 2>&1
 }
 
+# Lists an account's secrets on stdout. The server rate-limits (HTTP 429) and one
+# refused secret fails the whole listing, so retry with a growing pause.
+fetch_secrets() {
+    local cfg="$1" delay out
+    # PSONO_AGENT_RETRY_DELAYS: seconds before each retry (tests shorten it).
+    for delay in 0 ${PSONO_AGENT_RETRY_DELAYS:-5 15}; do
+        [[ "$delay" != "0" ]] && sleep "$delay"
+        if out=$(psonoci -c "$cfg" api-key secrets 2>/dev/null); then
+            echo "$out"
+            return 0
+        fi
+    done
+    return 1
+}
+
 load_keys() {
-    local count=0
+    local count=0 kept=0 full_sync=1
     local num_accounts
-    local cache_obj='{}'
+    local cache_obj='{}' prev_cache='{}' loaded_blobs
     num_accounts=$(jq '.accounts | length' "$CONFIG")
+
+    # Last good cache: an account whose listing fails keeps its entries from here,
+    # so a refused refresh never empties the wrapper's lookup table.
+    if [[ -s "$CACHE_DIR/secrets.json" ]]; then
+        prev_cache=$(jq -c 'if type == "object" then . else {} end' "$CACHE_DIR/secrets.json" 2>/dev/null) \
+            || prev_cache='{}'
+        [[ -z "$prev_cache" ]] && prev_cache='{}'
+    fi
+
+    # Key blobs the agent already holds; those keys need no request at all.
+    loaded_blobs=$(SSH_AUTH_SOCK="$SOCKET_PATH" ssh-add -L 2>/dev/null | awk '{print $2}')
 
     for i in $(seq 0 $((num_accounts - 1))); do
         local name psono_cfg secrets secret_ids
         name=$(jq -r ".accounts[$i].name" "$CONFIG")
         psono_cfg=$(expand_path "$(jq -r ".accounts[$i].psono_config" "$CONFIG")")
 
-        if ! secrets=$(psonoci -c "$psono_cfg" api-key secrets 2>/dev/null); then
-            log ERROR "Failed to fetch secrets for '$name'"
+        if ! secrets=$(fetch_secrets "$psono_cfg"); then
+            log ERROR "Failed to fetch secrets for '$name'; keeping its cached entries"
+            full_sync=0
+            cache_obj=$(echo "$prev_cache" | jq --arg cfg "$psono_cfg" --argjson existing "$cache_obj" '
+                $existing + with_entries(select(.value.psono_config == $cfg))
+            ')
             continue
         fi
 
@@ -82,10 +112,16 @@ load_keys() {
         ')
 
         while IFS= read -r secret_id; do
-            local title
+            local title pubkey blob
             title=$(echo "$secrets" | jq -r ".\"$secret_id\".title // \"${secret_id:0:8}\"")
+            # The listing carries the public key: no extra request to read it.
+            pubkey=$(echo "$secrets" | jq -r ".\"$secret_id\".ssh_key.key_public // \"\"")
+            blob=$(awk 'NR==1 {print $2}' <<< "$pubkey")
 
-            if psonoci -c "$psono_cfg" ssh add "$secret_id" \
+            if [[ -n "$blob" ]] && grep -qxF -- "$blob" <<< "$loaded_blobs"; then
+                # Same key as the one in Psono is already in the agent.
+                kept=$((kept + 1))
+            elif psonoci -c "$psono_cfg" ssh add "$secret_id" \
                 --ssh-auth-sock-path "$SOCKET_PATH" >/dev/null 2>&1; then
                 log INFO "Loaded [$name] $title"
                 count=$((count + 1))
@@ -94,20 +130,53 @@ load_keys() {
                 count=$((count + 1))
             else
                 log ERROR "Failed to load [$name] $title"
+                full_sync=0
+                continue
+            fi
+
+            # The key may have been replaced in Psono between the listing and the
+            # add: publish the listed public key only when the agent holds it.
+            # Read the list fully before matching: under pipefail, `grep -q` in the
+            # same pipeline quits early and the pipeline then reports a failure.
+            loaded_blobs=$(SSH_AUTH_SOCK="$SOCKET_PATH" ssh-add -L 2>/dev/null | awk '{print $2}')
+            # A mismatch is either that race (the next refresh adds the new key) or a
+            # secret whose stored public key does not belong to its private key.
+            # Either way the host list is still complete; without a .pub file the
+            # wrapper offers the agent's keys instead of pinning a wrong one.
+            if [[ -n "$blob" ]] && ! grep -qxF -- "$blob" <<< "$loaded_blobs"; then
+                log WARNING "Public key stored in Psono does not match the loaded key for [$name] $title"
+                rm -f "$CACHE_DIR/$secret_id.pub"
                 continue
             fi
 
             # Cache public key for IdentityFile matching
-            ( umask 077 && psonoci -c "$psono_cfg" secret get "$secret_id" ssh_key_public \
-                > "$CACHE_DIR/$secret_id.pub" 2>/dev/null ) || true
+            if [[ -n "$blob" ]]; then
+                ( umask 077 && printf '%s\n' "$pubkey" > "$CACHE_DIR/$secret_id.pub" )
+            else
+                ( umask 077 && psonoci -c "$psono_cfg" secret get "$secret_id" ssh_key_public \
+                    > "$CACHE_DIR/$secret_id.pub" 2>/dev/null ) || true
+            fi
         done < <(echo "$secrets" | jq -r 'keys[]')
     done
 
-    # Write cache atomically (owner-only)
-    ( umask 077 && echo "$cache_obj" > "$CACHE_DIR/secrets.json.tmp" )
-    mv -f "$CACHE_DIR/secrets.json.tmp" "$CACHE_DIR/secrets.json"
+    # Write cache atomically (owner-only). A short or failed write (full disk)
+    # must not replace the good cache nor count as a complete refresh.
+    if ( umask 077 && echo "$cache_obj" > "$CACHE_DIR/secrets.json.tmp" ) \
+        && jq -e 'type == "object"' "$CACHE_DIR/secrets.json.tmp" >/dev/null 2>&1 \
+        && mv -f "$CACHE_DIR/secrets.json.tmp" "$CACHE_DIR/secrets.json"; then
+        :
+    else
+        log ERROR "Could not write the cache; keeping the previous one"
+        rm -f "$CACHE_DIR/secrets.json.tmp"
+        full_sync=0
+    fi
     ( umask 077 && echo "$SOCKET_PATH" > "$CACHE_DIR/socket_path" )
-    log INFO "Total: $count key(s) loaded, cache written"
+    # Stamp only a complete refresh: the wrapper trusts a miss in a recently
+    # complete cache and skips the API.
+    if [[ $full_sync -eq 1 ]]; then
+        ( umask 077 && date +%s > "$CACHE_DIR/last_full_sync" )
+    fi
+    log INFO "Total: $count key(s) loaded, $kept already in agent, cache written (complete: $full_sync)"
 }
 
 ## Write PID file for ssh wrapper to signal reload
