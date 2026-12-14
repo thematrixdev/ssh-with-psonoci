@@ -99,6 +99,32 @@ cache_is_complete() {
     [[ $((now - synced)) -lt $max_age ]]
 }
 
+# Fetch all secrets for a Psono config; falls back to per-secret fetch if
+# `api-key secrets` fails due to an unsupported secret type.
+fetch_secrets() {
+    local cfg="$1" out errfile
+    errfile=$(mktemp "/tmp/psono-ssh-err-$$.XXXXXX")
+    trap "rm -f '$errfile'" RETURN
+
+    if out=$(psonoci -c "$cfg" api-key secrets 2>"$errfile") && [[ -n "$out" ]]; then
+        echo "$out"
+        return 0
+    fi
+
+    grep -qi "unsupported secret type" "$errfile" 2>/dev/null || return 1
+
+    local info acc='{}' sid item
+    info=$(psonoci -c "$cfg" api-key info 2>/dev/null) || return 1
+    while IFS= read -r sid; do
+        [[ -z "$sid" ]] && continue
+        if item=$(psonoci -c "$cfg" secret get "$sid" json 2>/dev/null) && [[ -n "$item" ]]; then
+            acc=$(jq -n --argjson acc "$acc" --arg id "$sid" --argjson item "$item" \
+                '$acc + {($id): $item}')
+        fi
+    done < <(echo "$info" | jq -r '.api_key_secrets[]? // empty')
+    echo "$acc"
+}
+
 # Sets FOUND_CFG, FOUND_ID, FOUND_NOTES; returns 0 on match
 # Tries local cache first, falls back to API when the cache is missing or old
 find_secret() {
@@ -131,8 +157,8 @@ find_secret() {
         local psono_cfg secrets secret_id
         psono_cfg=$(expand_path "$(jq -r ".accounts[$i].psono_config" "$CONFIG")")
 
-        secrets=$(psonoci -c "$psono_cfg" api-key secrets 2>/dev/null) || continue
-        secrets=$(echo "$secrets" | jq 'with_entries(select(.value.secret_type == "SSHKey"))')
+        secrets=$(fetch_secrets "$psono_cfg") || continue
+        secrets=$(echo "$secrets" | jq 'with_entries(select(.value.secret_type == "SSHKey" or .value.type == "ssh_key"))')
 
         secret_id=$(echo "$secrets" | jq -r --arg h "$host" \
             'to_entries[] | select(.value.title == $h) | .key' | head -1)

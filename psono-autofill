@@ -33,6 +33,32 @@ require_arg() { [[ $# -ge 2 && -n "${2:-}" ]] || die "missing value for $1"; }
 
 # ── Secret lookup ────────────────────────────────────────────────────────────
 
+# Fetch all secrets for a Psono config; falls back to per-secret fetch if
+# `api-key secrets` fails due to an unsupported secret type.
+fetch_secrets() {
+    local cfg="$1" out errfile
+    errfile=$(mktemp "/tmp/psono-autofill-err-$$.XXXXXX")
+    trap "rm -f '$errfile'" RETURN
+
+    if out=$(psonoci -c "$cfg" api-key secrets 2>"$errfile") && [[ -n "$out" ]]; then
+        echo "$out"
+        return 0
+    fi
+
+    grep -qi "unsupported secret type" "$errfile" 2>/dev/null || return 1
+
+    local info acc='{}' sid item
+    info=$(psonoci -c "$cfg" api-key info 2>/dev/null) || return 1
+    while IFS= read -r sid; do
+        [[ -z "$sid" ]] && continue
+        if item=$(psonoci -c "$cfg" secret get "$sid" json 2>/dev/null) && [[ -n "$item" ]]; then
+            acc=$(jq -n --argjson acc "$acc" --arg id "$sid" --argjson item "$item" \
+                '$acc + {($id): $item}')
+        fi
+    done < <(echo "$info" | jq -r '.api_key_secrets[]? // empty')
+    echo "$acc"
+}
+
 # Find a secret by keyword (case-insensitive substring match on title).
 # Sets: _FOUND_CFG, _FOUND_ID
 find_secret() {
@@ -51,7 +77,7 @@ find_secret() {
         [[ -n "$account_filter" && "$name" != "$account_filter" ]] && continue
 
         local secrets secret_id
-        secrets=$(psonoci -c "$psono_cfg" api-key secrets 2>/dev/null) || continue
+        secrets=$(fetch_secrets "$psono_cfg") || continue
 
         secret_id=$(echo "$secrets" | jq -r --arg k "$keyword" \
             'to_entries[] | select((.value.title // "" | ascii_downcase) | contains($k | ascii_downcase)) | .key' | head -1)
@@ -286,7 +312,7 @@ cmd_list() {
         psono_cfg=$(expand_path "$(jq -r ".accounts[$i].psono_config" "$CONFIG")")
 
         local secrets
-        secrets=$(psonoci -c "$psono_cfg" api-key secrets 2>/dev/null) || continue
+        secrets=$(fetch_secrets "$psono_cfg") || continue
 
         echo "=== $name ==="
         echo "$secrets" | jq -r 'to_entries[] | "  \(.value.title // "(untitled)")"' | sort

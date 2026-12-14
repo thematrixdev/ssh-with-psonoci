@@ -53,13 +53,37 @@ ssh_add_fallback() {
 
 # Lists an account's secrets on stdout. The server rate-limits (HTTP 429) and one
 # refused secret fails the whole listing, so retry with a growing pause.
+# If `api-key secrets` fails due to an unsupported secret type in psonoci,
+# fall back to `api-key info` + per-secret `secret get <id> json`, skipping
+# only secrets that fail with "unsupported secret type".
 fetch_secrets() {
-    local cfg="$1" delay out
+    local name="$1" cfg="$2" delay out err errfile
+    errfile=$(mktemp "$CACHE_DIR/.err.XXXXXX")
+    trap "rm -f '$errfile'" RETURN
+
     # PSONO_AGENT_RETRY_DELAYS: seconds before each retry (tests shorten it).
     for delay in 0 ${PSONO_AGENT_RETRY_DELAYS:-5 15}; do
         [[ "$delay" != "0" ]] && sleep "$delay"
-        if out=$(psonoci -c "$cfg" api-key secrets 2>/dev/null); then
+        if out=$(psonoci -c "$cfg" api-key secrets 2>"$errfile"); then
             echo "$out"
+            return 0
+        fi
+        if grep -qi "unsupported secret type" "$errfile" 2>/dev/null; then
+            log WARNING "api-key secrets hit unsupported secret type for '$name'; falling back to per-secret fetch" >&2
+            local info acc='{}' sid item
+            info=$(psonoci -c "$cfg" api-key info 2>/dev/null) || return 1
+            while IFS= read -r sid; do
+                [[ -z "$sid" ]] && continue
+                if item=$(psonoci -c "$cfg" secret get "$sid" json 2>"$errfile") && [[ -n "$item" ]]; then
+                    acc=$(jq -n --argjson acc "$acc" --arg id "$sid" --argjson item "$item" \
+                        '$acc + {($id): $item}')
+                elif grep -qi "unsupported secret type" "$errfile" 2>/dev/null; then
+                    log WARNING "Skipped unsupported secret $sid in '$name'" >&2
+                else
+                    return 1
+                fi
+            done < <(echo "$info" | jq -r '.api_key_secrets[]? // empty')
+            echo "$acc"
             return 0
         fi
     done
@@ -88,7 +112,7 @@ load_keys() {
         name=$(jq -r ".accounts[$i].name" "$CONFIG")
         psono_cfg=$(expand_path "$(jq -r ".accounts[$i].psono_config" "$CONFIG")")
 
-        if ! secrets=$(fetch_secrets "$psono_cfg"); then
+        if ! secrets=$(fetch_secrets "$name" "$psono_cfg"); then
             log ERROR "Failed to fetch secrets for '$name'; keeping its cached entries"
             full_sync=0
             cache_obj=$(echo "$prev_cache" | jq --arg cfg "$psono_cfg" --argjson existing "$cache_obj" '
@@ -97,8 +121,8 @@ load_keys() {
             continue
         fi
 
-        # api-key secrets now returns all secret types; keep only SSH keys
-        secrets=$(echo "$secrets" | jq 'with_entries(select(.value.secret_type == "SSHKey"))')
+        # api-key secrets returns secret_type="SSHKey"; secret get json returns type="ssh_key"
+        secrets=$(echo "$secrets" | jq 'with_entries(select(.value.secret_type == "SSHKey" or .value.type == "ssh_key"))')
 
         # Build cache: title → { notes, secret_id, psono_config }
         cache_obj=$(echo "$secrets" | jq --arg cfg "$psono_cfg" --argjson existing "$cache_obj" '
@@ -115,7 +139,12 @@ load_keys() {
             local title pubkey blob
             title=$(echo "$secrets" | jq -r ".\"$secret_id\".title // \"${secret_id:0:8}\"")
             # The listing carries the public key: no extra request to read it.
+            # In per-secret fallback mode, `secret get <id> json` omits ssh_key,
+            # so fetch ssh_key_public once here.
             pubkey=$(echo "$secrets" | jq -r ".\"$secret_id\".ssh_key.key_public // \"\"")
+            if [[ -z "$pubkey" ]]; then
+                pubkey=$(psonoci -c "$psono_cfg" secret get "$secret_id" ssh_key_public 2>/dev/null || true)
+            fi
             blob=$(awk 'NR==1 {print $2}' <<< "$pubkey")
 
             if [[ -n "$blob" ]] && grep -qxF -- "$blob" <<< "$loaded_blobs"; then
@@ -149,12 +178,14 @@ load_keys() {
                 continue
             fi
 
-            # Cache public key for IdentityFile matching
+            # Cache public key atomically for IdentityFile matching
             if [[ -n "$blob" ]]; then
-                ( umask 077 && printf '%s\n' "$pubkey" > "$CACHE_DIR/$secret_id.pub" )
-            else
-                ( umask 077 && psonoci -c "$psono_cfg" secret get "$secret_id" ssh_key_public \
-                    > "$CACHE_DIR/$secret_id.pub" 2>/dev/null ) || true
+                local pub="$CACHE_DIR/$secret_id.pub"
+                if ( umask 077 && printf '%s\n' "$pubkey" > "$pub.tmp" ) && [[ -s "$pub.tmp" ]]; then
+                    mv -f "$pub.tmp" "$pub"
+                else
+                    rm -f "$pub.tmp"
+                fi
             fi
         done < <(echo "$secrets" | jq -r 'keys[]')
     done

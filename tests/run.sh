@@ -64,6 +64,10 @@ acct=$(basename "$2" .toml)
 shift 2
 case "$1 $2" in
     "api-key secrets")
+        if [[ -e "$STUB_STATE/unsupported-$acct" ]]; then
+            echo "unsupported secret type" >&2
+            exit 1
+        fi
         [[ -e "$STUB_STATE/fail-$acct" ]] && exit 1
         # fail-once-<account>: refuse a single call, then answer again
         if [[ -e "$STUB_STATE/fail-once-$acct" ]]; then
@@ -71,6 +75,23 @@ case "$1 $2" in
             exit 1
         fi
         cat "$STUB_STATE/$acct.json"
+        ;;
+    "api-key info")
+        jq '{api_key_secrets: (keys + ["bad-secret"])}' "$STUB_STATE/$acct.json"
+        ;;
+    "secret get")
+        sid="$3" field="$4"
+        if [[ "$sid" == "bad-secret" ]]; then
+            echo "unsupported secret type" >&2
+            exit 1
+        fi
+        if [[ "$field" == "json" ]]; then
+            jq --arg id "$sid" '.[$id] | del(.secret_type, .ssh_key) + {type: (if .secret_type == "SSHKey" then "ssh_key" else "website" end)}' "$STUB_STATE/$acct.json"
+        elif [[ "$field" == "ssh_key_public" ]]; then
+            cat "$STUB_STATE/keys/$sid.pub"
+        else
+            exit 1
+        fi
         ;;
     "ssh add")
         SSH_AUTH_SOCK="$5" ssh-add "$STUB_STATE/keys/$3" 2>/dev/null
@@ -157,6 +178,21 @@ check "host with a mismatched key is still cached" cached host-c
 check "refresh with a mismatched key still counts as complete" test "$(cat "$CACHE/last_full_sync")" -gt "$stamp_rot"
 jq 'del(."id-c")' "$STATE/a.json" > "$STATE/a.json.new" && mv "$STATE/a.json.new" "$STATE/a.json"
 
+# Account b has an unsupported secret type: api-key secrets fails immediately,
+# daemon falls back to per-secret fetch, skips bad-secret, caches host-b, and
+# still completes the sync without retrying api-key secrets.
+touch "$STATE/unsupported-b"
+rm -f "$CACHE/id-b.pub"
+stamp_unsup=$(cat "$CACHE/last_full_sync")
+sleep 1.1
+n=$(cycles)
+wait_cycles $((n + 2))
+check "unsupported secret type falls back and keeps host cached" cached host-b
+check "unsupported secret type publishes public key" cmp -s "$CACHE/id-b.pub" "$STATE/keys/id-b.pub"
+check "unsupported secret is logged as skipped" grep -q "Skipped unsupported secret bad-secret" "$T/daemon.log"
+check "refresh with skipped unsupported secret still counts as complete" test "$(cat "$CACHE/last_full_sync")" -gt "$stamp_unsup"
+rm -f "$STATE/unsupported-b"
+
 # Cache cannot be written (target directory read-only): the good cache stays
 # and the refresh is not complete.
 n=$(cycles)
@@ -193,6 +229,14 @@ check "miss with no completed refresh falls back to the API" test "$(calls 'api-
 out=$(bash "$ROOT/ssh" -G host-a 2>/dev/null | grep -i '^user ')
 check "cached host uses its notes without an API call" \
     bash -c "[[ '$out' == 'user tester' && \$(grep -c 'api-key' '$STATE/calls.log') -eq 0 ]]"
+
+: > "$STATE/calls.log"
+rm -f "$CACHE/last_full_sync" "$CACHE/secrets.json"
+touch "$STATE/unsupported-b"
+out=$(bash "$ROOT/ssh" -G host-b 2>/dev/null | grep -i '^user ')
+rm -f "$STATE/unsupported-b"
+check "wrapper falls back to per-secret fetch on unsupported secret type" \
+    bash -c "[[ '$out' == 'user tester' ]]"
 
 echo
 [[ $FAILS -eq 0 ]] && echo "all passed" || echo "$FAILS failed"
